@@ -170,7 +170,7 @@ fn main() -> eframe::Result {
         log::info!("using XWayland backend (hide-to-tray needs it; HC_WAYLAND=1 overrides)");
     }
 
-    #[allow(unused_variables)] // show/quit events are Windows-only; Linux gets 0s.
+    #[allow(unused_variables)] // show/quit events are Windows-only; Linux and macOS get 0s.
     let (show_event, quit_event) = match platform::claim_single_instance(has("--quit"), simulate) {
         platform::Instance::Secondary => return Ok(()),
         platform::Instance::Primary {
@@ -268,6 +268,8 @@ fn main() -> eframe::Result {
                     })
                     .ok();
             }
+            #[cfg(target_os = "macos")]
+            platform::serve_instance(shared.clone());
             let mut app = ui::HeadsetApp::new(shared, ui_rx, tray_thread, !minimized);
             // dev aids for screenshots: HC_DEV_PAGE picks a page or opens a panel, HC_DEV_SCROLL=px scrolls
             match std::env::var("HC_DEV_PAGE").as_deref() {

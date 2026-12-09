@@ -36,8 +36,8 @@ fn load_font() -> Option<FontVec> {
     system_font_bytes(true).and_then(|b| FontVec::try_from_vec(b).ok())
 }
 
-/// System UI font bytes. Windows: Segoe UI; Linux: first match walking the
-/// font dirs (DejaVu/Liberation/Noto, bold preferred when asked).
+/// System UI font bytes. Windows: Segoe UI; Linux and macOS: first match walking the
+/// font dirs (DejaVu/Liberation/Noto, or San Francisco/Arial; bold preferred when asked).
 pub(crate) fn system_font_bytes(prefer_bold: bool) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
@@ -67,6 +67,10 @@ pub(crate) fn system_font_bytes(prefer_bold: bool) -> Option<Vec<u8>> {
                 "DejaVuSans.ttf",
                 "LiberationSans-Regular.ttf",
                 "NotoSans-Regular.ttf",
+                // macOS. shortcut: SFNS.ttf is a variable font we can only read at regular weight,
+                // so bold comes from Arial; pick the weight axis if the mix looks off.
+                "Arial Bold.ttf",
+                "SFNS.ttf",
             ]
         } else {
             &[
@@ -76,9 +80,14 @@ pub(crate) fn system_font_bytes(prefer_bold: bool) -> Option<Vec<u8>> {
                 "DejaVuSans-Bold.ttf",
                 "LiberationSans-Bold.ttf",
                 "NotoSans-Bold.ttf",
+                "SFNS.ttf",
+                "Arial.ttf",
             ]
         };
-        let mut dirs = vec![std::path::PathBuf::from("/usr/share/fonts")];
+        let mut dirs = vec![
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/System/Library/Fonts"),
+        ];
         if let Some(h) = std::env::var_os("HOME") {
             dirs.push(std::path::PathBuf::from(&h).join(".local/share/fonts"));
             dirs.push(std::path::PathBuf::from(&h).join(".fonts"));

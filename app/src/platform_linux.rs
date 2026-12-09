@@ -138,30 +138,6 @@ pub fn claim_single_instance(_quit: bool, sim: bool) -> Instance {
     }
 }
 
-// ----------------------------------------------------------------------------------------------- wake event
-
-/// Channel-based wake-up for the tray loop (replaces the Win32 event handle).
-#[derive(Clone)]
-pub struct WakeEvent {
-    tx: crossbeam_channel::Sender<()>,
-    rx: crossbeam_channel::Receiver<()>,
-}
-
-impl WakeEvent {
-    pub fn new() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        WakeEvent { tx, rx }
-    }
-    pub fn signal(&self) {
-        let _ = self.tx.send(());
-    }
-    /// Drain pending wakes, then block up to `timeout` for the next one.
-    pub fn wait_timeout(&self, timeout: std::time::Duration) {
-        while self.rx.try_recv().is_ok() {}
-        let _ = self.rx.recv_timeout(timeout);
-    }
-}
-
 // ----------------------------------------------------------------------------------------------- shell & window
 
 pub fn open_bluetooth_settings() {

@@ -1,6 +1,8 @@
-//! Paired Bluetooth Classic discovery and RFCOMM transport (WinRT on Windows, BlueZ on Linux).
+//! Paired Bluetooth Classic discovery and RFCOMM transport (WinRT on Windows, BlueZ on Linux, IOBluetooth on macOS).
 
 pub mod discovery;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod rfcomm;
 
 pub use discovery::{DiscoveryEvent, PairedDevice, Watcher, paired_devices};

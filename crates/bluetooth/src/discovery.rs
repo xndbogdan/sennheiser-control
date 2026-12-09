@@ -1,4 +1,4 @@
-//! Paired Bluetooth Classic devices and their connection state (WinRT `DeviceWatcher`).
+//! Paired Bluetooth Classic devices and their connection state (WinRT `DeviceWatcher`; polled on Linux and macOS).
 
 #[cfg(windows)]
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -21,7 +21,7 @@ const PROP_ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedDevice {
-    /// WinRT device id, usable with `BluetoothDevice::FromIdAsync`.
+    /// What `RfcommLink::connect` takes: the WinRT device id, or the address on Linux and macOS.
     pub id: String,
     pub name: String,
     pub address: String,
@@ -254,13 +254,9 @@ fn assert_send() {
 
 // ----------------------------------------------------------------------------------------------- BlueZ (Linux)
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod bluez {
-    use std::collections::HashMap;
-    use std::time::Duration;
-
-    use super::{DiscoveryEvent, PairedDevice};
-    use crossbeam_channel::{Receiver, unbounded};
+    use super::PairedDevice;
 
     /// Shared tokio runtime for the blocking BlueZ calls below.
     pub fn rt() -> &'static tokio::runtime::Runtime {
@@ -327,8 +323,19 @@ mod bluez {
     pub fn paired_devices() -> Result<Vec<PairedDevice>, String> {
         rt().block_on(snapshot()).map_err(|e| e.to_string())
     }
+}
 
-    /// Live watcher, polled: BlueZ has event streams but a 2 s diff loop is
+// ----------------------------------------------------------------------------------------------- polled watcher (Linux, macOS)
+
+#[cfg(not(windows))]
+mod poll {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use super::{DiscoveryEvent, PairedDevice, paired_devices};
+    use crossbeam_channel::{Receiver, unbounded};
+
+    /// Live watcher, polled: both stacks have event streams but a 2 s diff loop is
     /// simpler and plenty fast for connect/disconnect tracking.
     /// Dropping the watcher stops its thread.
     pub struct Watcher {
@@ -339,12 +346,12 @@ mod bluez {
     use std::sync::Arc;
 
     impl Watcher {
-        /// `_remembered` is a Windows workaround; BlueZ keeps paired state across adapters per device.
+        /// `_remembered` is a Windows workaround; BlueZ and macOS keep paired state per device.
         pub fn start(
             _remembered: Option<&str>,
         ) -> Result<(Self, Receiver<DiscoveryEvent>), String> {
             // fail fast when BlueZ/adapter is missing so the engine reports it once
-            let first = rt().block_on(snapshot()).map_err(|e| e.to_string())?;
+            let first = paired_devices()?;
             let (tx, rx) = unbounded();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let thread = {
@@ -360,8 +367,7 @@ mod bluez {
                         let _ = tx.send(DiscoveryEvent::EnumerationCompleted);
                         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                             std::thread::sleep(Duration::from_secs(2));
-                            let cur: HashMap<String, PairedDevice> = rt()
-                                .block_on(snapshot())
+                            let cur: HashMap<String, PairedDevice> = paired_devices()
                                 .unwrap_or_default()
                                 .into_iter()
                                 .map(|d| (d.id.clone(), d))
@@ -414,7 +420,11 @@ mod bluez {
     // ponytail: tests need real BlueZ + paired hardware; the sim covers engine logic.
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use crate::macos::paired_devices;
+#[cfg(target_os = "linux")]
+pub use bluez::paired_devices;
+#[cfg(target_os = "linux")]
 pub(crate) use bluez::rt;
 #[cfg(not(windows))]
-pub use bluez::{Watcher, paired_devices};
+pub use poll::Watcher;

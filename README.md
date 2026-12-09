@@ -67,6 +67,14 @@ for crash-report uploads): `cargo build --release -p app`, then copy
 settings first. Details and quirks are in [`DEVELOPMENT.md`](DEVELOPMENT.md#linux-build).
 Tested on Fedora/KDE with M4 firmware 3.37.3.
 
+### macOS
+
+New and not yet tried on a real Mac, so expect rough edges and please report what you find. There's no release
+build yet: with Rust and the Xcode command line tools installed, run `sh assets/macos/bundle.sh` and open
+`target/release/Sennheiser Control.app`. Pair and connect the headphones in System Settings → Bluetooth first, and
+allow Bluetooth when macOS asks. It lives in the menu bar: left-click for the window, right-click for the quick
+menu. Details are in [`DEVELOPMENT.md`](DEVELOPMENT.md#macos-build).
+
 ## Good to know
 
 - Low-battery alerts are regular Windows notifications, so they only show up if notifications are on.

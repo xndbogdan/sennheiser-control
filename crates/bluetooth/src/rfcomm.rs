@@ -1,10 +1,15 @@
-//! RFCOMM byte link to a paired device's custom SPP service (WinRT `StreamSocket`).
+//! RFCOMM byte link to a paired device's custom SPP service (WinRT `StreamSocket`, BlueZ socket, IOBluetooth channel).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_os = "macos"))]
+use std::sync::Mutex;
+#[cfg(not(target_os = "macos"))]
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::Receiver;
+#[cfg(not(target_os = "macos"))]
+use crossbeam_channel::{Sender, unbounded};
 #[cfg(windows)]
 use windows::Devices::Bluetooth::Rfcomm::RfcommServiceId;
 #[cfg(windows)]
@@ -25,7 +30,7 @@ pub enum LinkError {
     #[error("connection timed out")]
     Timeout,
     #[error("Bluetooth error: {0}")]
-    BlueZ(String),
+    Os(String),
     #[error("link closed")]
     Closed,
 }
@@ -41,8 +46,23 @@ pub struct RfcommLink {
     socket: StreamSocket,
     #[cfg(windows)]
     writer: Mutex<DataWriter>,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     write: Mutex<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    mac: crate::macos::Link,
+}
+
+#[cfg(target_os = "macos")]
+impl RfcommLink {
+    /// Resolve `service` on the device via SDP and connect. Blocks; call from a worker thread.
+    pub fn connect(
+        device_id: &str,
+        service: u128,
+        timeout: Duration,
+    ) -> Result<(Arc<Self>, Receiver<LinkEvent>), LinkError> {
+        let (mac, rx) = crate::macos::Link::connect(device_id, service, timeout)?;
+        Ok((Arc::new(Self { mac }), rx))
+    }
 }
 
 #[cfg(windows)]
@@ -120,7 +140,7 @@ impl RfcommLink {
 /// BlueZ transport: resolve the RFCOMM channel with a manual SDP query over
 /// L2CAP, then connect directly. (BlueZ's profile/`ConnectProfile` path hangs
 /// against this headset, so SDP + direct connect it is.)
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 impl RfcommLink {
     /// Resolve `service` on the device via SDP and connect. Blocks; call from a worker thread.
     pub fn connect(
@@ -158,7 +178,7 @@ impl RfcommLink {
 
 /// One RFCOMM attempt on a single channel: connect, hand the fd to blocking
 /// std IO, start the reader. Returns the live link + its event channel.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn try_channel(
     addr: bluer::Address,
     channel: u8,
@@ -171,15 +191,13 @@ fn try_channel(
         tokio::time::timeout(timeout, bluer::rfcomm::Stream::connect(sa))
             .await
             .map_err(|_| LinkError::Timeout)?
-            .map_err(|e| LinkError::BlueZ(e.to_string()))
+            .map_err(|e| LinkError::Os(e.to_string()))
     })?;
 
     // hand the fd to blocking std IO so the engine's sync threads can use it directly
     let dup = unsafe { libc::dup(stream.as_raw_fd()) };
     if dup < 0 {
-        return Err(LinkError::BlueZ(
-            std::io::Error::last_os_error().to_string(),
-        ));
+        return Err(LinkError::Os(std::io::Error::last_os_error().to_string()));
     }
     unsafe {
         let flags = libc::fcntl(dup, libc::F_GETFL);
@@ -191,7 +209,7 @@ fn try_channel(
     let reader = unsafe { std::fs::File::from_raw_fd(dup) };
     let writer = reader
         .try_clone()
-        .map_err(|e| LinkError::BlueZ(e.to_string()))?;
+        .map_err(|e| LinkError::Os(e.to_string()))?;
     let (tx, rx) = unbounded();
     let probe_tx = tx.clone();
     let link = Arc::new(RfcommLink {
@@ -207,7 +225,7 @@ fn try_channel(
 // A just-connected link counts as ours unless the headset already closed it
 // (the GAIA UUID is exposed on two channels; the wrong one drops the DLC
 // instantly). Data also proves liveness — requeue it so the session keeps it.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn link_alive(rx: &Receiver<LinkEvent>, tx: &Sender<LinkEvent>) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_millis(700);
     loop {
@@ -229,9 +247,9 @@ fn link_alive(rx: &Receiver<LinkEvent>, tx: &Sender<LinkEvent>) -> bool {
 
 /// SDP ServiceSearch (0x02) + ServiceAttribute (0x04) for one UUID, returning
 /// every RFCOMM channel in its ProtocolDescriptorLists (attr 0x0004), in order.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 async fn sdp_rfcomm_channels(addr: bluer::Address, uuid: u128) -> Result<Vec<u8>, LinkError> {
-    let err = |e: std::io::Error| LinkError::BlueZ(e.to_string());
+    let err = |e: std::io::Error| LinkError::Os(e.to_string());
     let sa = bluer::l2cap::SocketAddr {
         addr,
         addr_type: bluer::AddressType::BrEdr,
@@ -270,14 +288,14 @@ async fn sdp_rfcomm_channels(addr: bluer::Address, uuid: u128) -> Result<Vec<u8>
     Ok(channels)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 async fn sdp_transact(
     sock: &bluer::l2cap::SeqPacket,
     pdu: u8,
     tid: u16,
     params: &[u8],
 ) -> Result<Vec<u8>, LinkError> {
-    let fail = |m: String| LinkError::BlueZ(m);
+    let fail = |m: String| LinkError::Os(m);
     let mut req = vec![pdu];
     req.extend_from_slice(&tid.to_be_bytes());
     req.extend_from_slice(&(params.len() as u16).to_be_bytes());
@@ -312,7 +330,7 @@ async fn sdp_transact(
 }
 
 /// Find `19 00 03 08 <channel>` (UUID16 RFCOMM + UINT8 channel) in attr bytes.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn sdp_find_channel(data: &[u8]) -> Option<u8> {
     data.windows(5).find_map(|w| {
         if w[0] == 0x19 && w[1] == 0x00 && w[2] == 0x03 && w[3] == 0x08 {
@@ -348,7 +366,7 @@ fn read_loop(reader: DataReader, tx: Sender<LinkEvent>) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn read_loop(mut file: std::fs::File, tx: Sender<LinkEvent>) {
     use std::io::Read;
     loop {
@@ -381,7 +399,7 @@ impl RfcommLink {
             w.StoreAsync()?.join()?;
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
             use std::io::Write;
             let mut w = self.write.lock().map_err(|_| LinkError::Closed)?;
@@ -389,13 +407,15 @@ impl RfcommLink {
             w.flush().map_err(|_| LinkError::Closed)?;
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        self.mac.send(bytes)
     }
 
     pub fn close(&self) {
         #[cfg(windows)]
         let _ = self.socket.Close();
         // shutdown unblocks the reader thread's blocking read; fds close on drop
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
             let fd = self.write.lock().map(|w| w.as_raw_fd()).unwrap_or(-1);
@@ -405,6 +425,8 @@ impl RfcommLink {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        self.mac.close();
     }
 }
 

@@ -18,7 +18,7 @@ cargo run -p hsctl -- info          # CLI: dump everything the headset reports
 ```
 crates/protocol   GAIA framing, typed requests/updates, EQ math, products and capabilities (pure Rust, unit-tested)
 crates/headset    shared core: headset state, refresh reads, action -> GAIA writes, simulated MOMENTUM 4 (pure Rust)
-crates/bluetooth  WinRT device watcher + RFCOMM link
+crates/bluetooth  device watcher + RFCOMM link (WinRT, BlueZ, IOBluetooth)
 crates/engine     GAIA client, session worker, engine actor (Windows side of the core)
 crates/web        wasm-bindgen wrapper of the core for the web app
 app               eframe/egui window, tray thread (own message loop), settings, Windows glue
@@ -145,3 +145,39 @@ Settings and logs live in `~/.config/SennheiserControl/` (`settings.json`, `app.
 Known gaps: GNOME needs an AppIndicator/SNI shell extension for the tray icon (KDE works out
 of the box). Second-launch window showing and `--quit` are not wired up on Linux yet (the
 lockfile only blocks a second instance; quit via the tray menu).
+
+## macOS build
+
+Status: compiles and lints clean for `aarch64-apple-darwin`, but has not run on a Mac yet. Everything
+below is how it is built to work, not what was observed.
+
+Prereq: Rust and the Xcode command line tools (`xcode-select --install`). No other packages.
+
+```
+sh assets/macos/bundle.sh      # target/release/Sennheiser Control.app (ad-hoc signed)
+cargo run -p app -- --sim      # simulated headset, no hardware needed
+cargo run -p hsctl -- scan     # list paired headsets (IOBluetooth check)
+cargo test --workspace
+```
+
+It is the same app as on Windows and Linux; the macOS parts are `crates/bluetooth/src/macos.rs` and
+`app/src/platform_mac.rs`, plus `cfg(target_os = "macos")` branches in the tray.
+
+- Bluetooth is `IOBluetooth.framework` through the `objc2-io-bluetooth` bindings. Discovery polls the paired
+  devices (the 2 s diff loop Linux uses). Each RFCOMM link has its own thread, because IOBluetooth delivers a
+  channel's data to the run loop of the thread that opened it; that thread parks in its run loop and wakes for
+  incoming data or a queued write. Channels come from the cached SDP records (a query is sent when there are
+  none), and as on Linux every channel that lists the GAIA UUID is tried, keeping the first that survives 700 ms.
+- The menu bar icon has to live on the main thread, so the tray thread only paces it and the work is dispatched
+  to the main queue. Dark or light glyphs follow the status item's own appearance, since the menu bar takes its
+  colour from the wallpaper rather than from the app theme.
+- The bundle matters: `Info.plist` carries the Bluetooth usage text (macOS kills an app that touches Bluetooth
+  without it) and `LSUIElement`, which hides the Dock icon. A bare `cargo run` binary shows a Dock icon and uses
+  the Bluetooth permission of the terminal it was started from.
+- "Open at login" writes `~/Library/LaunchAgents/io.github.xndbogdan.sennheiser-control.plist`.
+- Settings and logs live in `~/Library/Application Support/SennheiserControl/`. `instance.sock` in that folder is
+  the single-instance lock; a second launch uses it to show the running window, `--quit` to stop it.
+
+Known gaps: the window opens at the default spot instead of under the menu bar icon and has square corners;
+low-battery banners go through `osascript` and are listed under Script Editor; the app is not notarized, so a
+downloaded build needs right-click → Open the first time.

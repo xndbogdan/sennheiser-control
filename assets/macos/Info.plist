@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Sennheiser Control</string>
+    <key>CFBundleDisplayName</key>
+    <string>Sennheiser Control</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.xndbogdan.sennheiser-control</string>
+    <key>CFBundleExecutable</key>
+    <string>sennheiser-control</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <!-- menu bar app: no Dock icon -->
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- macOS kills an app that touches Bluetooth without this text -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Sennheiser Control talks to your headphones over Bluetooth to read the battery and change their settings.</string>
+</dict>
+</plist>

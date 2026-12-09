@@ -1,6 +1,7 @@
 //! Tray thread: owns the notification-area icon and its menu.
 //! Windows runs its own Win32 message loop; Linux blocks on the shared wake channel
-//! (the tray-icon KSNI backend pumps D-Bus on its own worker thread).
+//! (the tray-icon KSNI backend pumps D-Bus on its own worker thread). On macOS the
+//! thread only paces the icon, which has to live on the main thread.
 
 pub mod icon;
 pub mod menu;
@@ -54,9 +55,15 @@ fn tray_icon_size() -> u32 {
 }
 
 /// SNI pixmaps take any size; 32 keeps the battery number legible.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn tray_icon_size() -> u32 {
     32
+}
+
+/// The menu bar scales the image to its own height; 44 px is that height on a Retina display.
+#[cfg(target_os = "macos")]
+fn tray_icon_size() -> u32 {
+    44
 }
 
 struct Rendered {
@@ -70,59 +77,173 @@ struct LowBattery {
     warned: bool,
 }
 
-fn run(shared: Arc<Shared>) {
-    let renderer = IconRenderer::new();
-    let state = shared.engine.snapshot();
-    let settings = shared.settings();
-    let mut rendered = Rendered {
-        visual: visual(&state),
-        size: tray_icon_size(),
-        light: crate::platform::taskbar_is_light(),
-    };
-    let make_icon = |r: &Rendered| {
-        Icon::from_rgba(renderer.tray(r.visual, r.size, r.light), r.size, r.size).ok()
-    };
+/// The icon, its menu and what they currently show.
+struct Tray {
+    shared: Arc<Shared>,
+    renderer: IconRenderer,
+    tray: TrayIcon,
+    rendered: Rendered,
+    seen: (u64, u64, bool),
+    low: LowBattery,
+}
 
-    let tray = match TrayIconBuilder::new()
-        .with_tooltip(menu::tooltip(&state))
-        .with_icon(make_icon(&rendered).expect("tray icon"))
-        .with_menu(Box::new(menu::build(
-            &state,
-            &settings,
-            crate::platform::autostart_enabled(),
-        )))
-        .with_menu_on_left_click(false)
-        .build()
-    {
-        Ok(t) => t,
-        Err(e) => {
-            log::error!("tray icon failed: {e}");
-            return;
-        }
-    };
-    {
-        let shared = shared.clone();
-        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = e
-            {
-                shared.send_ui(UiCmd::Toggle);
+fn make_icon(renderer: &IconRenderer, r: &Rendered) -> Option<Icon> {
+    Icon::from_rgba(renderer.tray(r.visual, r.size, r.light), r.size, r.size).ok()
+}
+
+impl Tray {
+    fn new(shared: Arc<Shared>) -> Option<Self> {
+        let renderer = IconRenderer::new();
+        let state = shared.engine.snapshot();
+        let settings = shared.settings();
+        let rendered = Rendered {
+            visual: visual(&state),
+            size: tray_icon_size(),
+            light: crate::platform::taskbar_is_light(),
+        };
+        let tray = match TrayIconBuilder::new()
+            .with_tooltip(menu::tooltip(&state))
+            .with_icon(make_icon(&renderer, &rendered).expect("tray icon"))
+            .with_menu(Box::new(menu::build(
+                &state,
+                &settings,
+                crate::platform::autostart_enabled(),
+            )))
+            .with_menu_on_left_click(false)
+            .build()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("tray icon failed: {e}");
+                return None;
             }
-        }));
+        };
+        {
+            let shared = shared.clone();
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = e
+                {
+                    shared.send_ui(UiCmd::Toggle);
+                }
+            }));
+        }
+        {
+            let shared = shared.clone();
+            MenuEvent::set_event_handler(Some(move |e: MenuEvent| menu::handle(&e.id.0, &shared)));
+        }
+        let seen = (
+            shared.engine.version(),
+            shared.settings_version(),
+            crate::platform::autostart_enabled(),
+        );
+        Some(Self {
+            shared,
+            renderer,
+            tray,
+            rendered,
+            seen,
+            low: LowBattery { warned: false },
+        })
     }
+
+    /// Whether the icon sits on a light bar and needs dark glyphs.
+    fn bar_is_light(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(light) = menu_bar_is_light(&self.tray) {
+            return light;
+        }
+        crate::platform::taskbar_is_light()
+    }
+
+    /// Bring the icon, tooltip and menu up to date with the engine and the settings.
+    fn tick(&mut self) {
+        let now = (
+            self.shared.engine.version(),
+            self.shared.settings_version(),
+            crate::platform::autostart_enabled(),
+        );
+        let state = self.shared.engine.snapshot();
+        let next = Rendered {
+            visual: visual(&state),
+            size: tray_icon_size(),
+            light: self.bar_is_light(),
+        };
+        if next.visual != self.rendered.visual
+            || next.size != self.rendered.size
+            || next.light != self.rendered.light
+        {
+            self.rendered = next;
+            let _ = self
+                .tray
+                .set_icon(make_icon(&self.renderer, &self.rendered));
+        }
+        if now != self.seen {
+            self.seen = now;
+            let settings = self.shared.settings();
+            let _ = self.tray.set_tooltip(Some(menu::tooltip(&state)));
+            self.tray
+                .set_menu(Some(Box::new(menu::build(&state, &settings, now.2))));
+            check_low_battery(
+                &self.tray,
+                &state,
+                settings.low_battery_threshold,
+                &mut self.low,
+            );
+        }
+    }
+}
+
+/// AppKit only allows a status item on the main thread, so on macOS the tray lives there and the
+/// tray thread just paces it. `f` gets the slot holding it.
+#[cfg(target_os = "macos")]
+fn on_main(f: impl FnOnce(&mut Option<Tray>) + Send + 'static) {
+    thread_local! {
+        static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
+    }
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        TRAY.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                f(&mut slot);
+            }
+        });
+    });
+}
+
+/// The menu bar takes its colour from the wallpaper, not from the app theme, so ask the status item itself.
+#[cfg(target_os = "macos")]
+fn menu_bar_is_light(tray: &TrayIcon) -> Option<bool> {
+    use objc2_app_kit::{
+        NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    };
+    let mtm = objc2::MainThreadMarker::new()?;
+    let button = tray.ns_status_item()?.button(mtm)?;
+    let (aqua, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let best = button
+        .effectiveAppearance()
+        .bestMatchFromAppearancesWithNames(&objc2_foundation::NSArray::from_slice(&[aqua, dark]))?;
+    Some(&*best == aqua)
+}
+
+fn run(shared: Arc<Shared>) {
+    #[cfg(not(target_os = "macos"))]
+    let Some(mut tray) = Tray::new(shared.clone()) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
     {
         let shared = shared.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| menu::handle(&e.id.0, &shared)));
+        on_main(move |slot| {
+            *slot = Tray::new(shared);
+            // the first look at the real menu bar, before the first wake-up
+            if let Some(tray) = slot {
+                tray.tick();
+            }
+        });
     }
-    let mut seen = (
-        shared.engine.version(),
-        shared.settings_version(),
-        crate::platform::autostart_enabled(),
-    );
-    let mut low = LowBattery { warned: false };
     loop {
         #[cfg(windows)]
         unsafe {
@@ -144,33 +265,17 @@ fn run(shared: Arc<Shared>) {
         if shared.quitting.load(Ordering::SeqCst) {
             break;
         }
-        let now = (
-            shared.engine.version(),
-            shared.settings_version(),
-            crate::platform::autostart_enabled(),
-        );
-        let state = shared.engine.snapshot();
-        let next = Rendered {
-            visual: visual(&state),
-            size: tray_icon_size(),
-            light: crate::platform::taskbar_is_light(),
-        };
-        if next.visual != rendered.visual
-            || next.size != rendered.size
-            || next.light != rendered.light
-        {
-            rendered = next;
-            let _ = tray.set_icon(make_icon(&rendered));
-        }
-        if now != seen {
-            seen = now;
-            let settings = shared.settings();
-            let _ = tray.set_tooltip(Some(menu::tooltip(&state)));
-            tray.set_menu(Some(Box::new(menu::build(&state, &settings, now.2))));
-            check_low_battery(&tray, &state, settings.low_battery_threshold, &mut low);
-        }
+        #[cfg(not(target_os = "macos"))]
+        tray.tick();
+        #[cfg(target_os = "macos")]
+        on_main(|slot| {
+            if let Some(tray) = slot {
+                tray.tick();
+            }
+        });
     }
-    drop(tray);
+    #[cfg(target_os = "macos")]
+    on_main(|slot| *slot = None);
 }
 
 fn check_low_battery(tray: &TrayIcon, state: &AppState, threshold: u8, low: &mut LowBattery) {
@@ -235,8 +340,14 @@ fn copy_wide(dst: &mut [u16], s: &str) {
     }
 }
 
+/// Notification Center banner (no tray icon attachment on macOS).
+#[cfg(target_os = "macos")]
+pub fn notify(_tray: &TrayIcon, title: &str, body: &str, _warning: bool) {
+    crate::platform::notify(title, body);
+}
+
 /// Desktop notification via D-Bus (no tray icon attachment on Linux).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn notify(_tray: &TrayIcon, title: &str, body: &str, warning: bool) {
     let mut n = notify_rust::Notification::new();
     n.summary(title)
