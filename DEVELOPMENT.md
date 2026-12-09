@@ -109,6 +109,9 @@ gh release create vX.Y.Z --target main --title "Sennheiser Control X.Y.Z" sennhe
 
 Bump the version in `Cargo.toml` (workspace) and `app/app.rc` first.
 
+The macOS file is built on a Mac: `sh assets/macos/dmg.sh`, uploaded as `sennheiser-control-mac-universal.dmg`
+with its `.sha256`.
+
 ## Linux build
 
 Prereq: a C `libdbus` for linking (`sudo dnf install dbus-devel openssl-devel` /
@@ -155,7 +158,7 @@ instance. Not looked at yet: the menu bar icon and menu, notifications, "Open at
 Prereq: Rust and the Xcode command line tools (`xcode-select --install`). No other packages.
 
 ```
-sh assets/macos/bundle.sh      # target/release/Sennheiser Control.app (ad-hoc signed)
+sh assets/macos/bundle.sh      # target/release/Sennheiser Control.app (universal: arm64 + x86_64, ad-hoc signed)
 sh assets/macos/dmg.sh         # the same, packed as Sennheiser-Control-<version>.dmg (drag onto Applications)
 cargo run -p app -- --sim      # simulated headset, no hardware needed
 cargo run -p hsctl -- scan     # list paired headsets (IOBluetooth check)

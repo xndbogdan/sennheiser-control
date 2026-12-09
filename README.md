@@ -69,11 +69,15 @@ Tested on Fedora/KDE with M4 firmware 3.37.3.
 
 ### macOS
 
-New and not yet tried on a real Mac, so expect rough edges and please report what you find. There's no release
-build yet: with Rust and the Xcode command line tools installed, run `sh assets/macos/dmg.sh`, open
-`target/release/Sennheiser-Control-<version>.dmg` and drag the app onto Applications. Pair and connect the headphones in System Settings → Bluetooth first, and
-allow Bluetooth when macOS asks. It lives in the menu bar: left-click for the window, right-click for the quick
-menu. Details are in [`DEVELOPMENT.md`](DEVELOPMENT.md#macos-build).
+Grab `sennheiser-control-mac-universal.dmg` from [Releases](https://github.com/xndbogdan/sennheiser-control/releases)
+(one build for Apple silicon and Intel), open it and drag the app onto Applications. It isn't notarized, so macOS
+blocks the first launch: System Settings → Privacy & Security → *Open Anyway*. Pair and connect the headphones in
+System Settings → Bluetooth first, and allow Bluetooth when macOS asks. It lives in the menu bar: left-click for the
+window, right-click for the quick menu.
+
+New, and tried on a single Mac so far (macOS 26, M4 firmware 3.38.3), so expect rough edges and please report what
+you find. To build it yourself, with Rust and the Xcode command line tools installed: `sh assets/macos/dmg.sh`.
+Details are in [`DEVELOPMENT.md`](DEVELOPMENT.md#macos-build).
 
 ## Good to know
 

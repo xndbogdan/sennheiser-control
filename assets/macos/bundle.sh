@@ -3,12 +3,17 @@
 set -eu
 cd "$(dirname "$0")/../.."
 
-cargo build --release -p app
+# one binary for Apple silicon and Intel Macs
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --release -p app --target aarch64-apple-darwin
+cargo build --release -p app --target x86_64-apple-darwin
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
 app="target/release/Sennheiser Control.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/sennheiser-control "$app/Contents/MacOS/"
+lipo -create -output "$app/Contents/MacOS/sennheiser-control" \
+    target/aarch64-apple-darwin/release/sennheiser-control \
+    target/x86_64-apple-darwin/release/sennheiser-control
 sed "s/@VERSION@/$version/g" assets/macos/Info.plist > "$app/Contents/Info.plist"
 
 # the icon comes from the PNGs the Linux install uses
