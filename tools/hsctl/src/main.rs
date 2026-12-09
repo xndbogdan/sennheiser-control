@@ -487,7 +487,12 @@ fn run() -> Result<(), String> {
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    match run() {
+    // macOS hands the headset's replies to the main thread's run loop, so the work moves off it
+    #[cfg(target_os = "macos")]
+    let result = bluetooth::with_main_loop(run);
+    #[cfg(not(target_os = "macos"))]
+    let result = run();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

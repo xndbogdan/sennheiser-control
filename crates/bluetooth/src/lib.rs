@@ -5,5 +5,8 @@ pub mod discovery;
 mod macos;
 pub mod rfcomm;
 
+#[cfg(target_os = "macos")]
+pub use macos::with_main_loop;
+
 pub use discovery::{DiscoveryEvent, PairedDevice, Watcher, paired_devices};
 pub use rfcomm::{LinkError, LinkEvent, RfcommLink};

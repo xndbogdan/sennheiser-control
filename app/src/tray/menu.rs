@@ -575,6 +575,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "muda only builds a menu on the main thread, and tests run off it"
+    )]
     fn menu_mirrors_state_and_every_id_is_handled() {
         let state = custom_m4();
         let mut items = Vec::new();

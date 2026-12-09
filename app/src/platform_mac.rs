@@ -65,8 +65,26 @@ pub fn set_autostart(enable: bool) -> std::io::Result<()> {
     }
 }
 
-/// No earlier macOS build to migrate from.
-pub fn migrate_legacy_install() {}
+/// Whether a login item written for `exe` is worth keeping: not when the app runs straight from a
+/// disk image or from the random folder macOS runs a quarantined download in.
+fn lasting_path(exe: &str) -> bool {
+    !exe.starts_with("/Volumes/") && !exe.contains("/AppTranslocation/")
+}
+
+/// No earlier macOS build to migrate from. What does move is the app itself (into Applications,
+/// typically), and the login item holds its path, so point an existing one at where it runs from now.
+pub fn migrate_legacy_install() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let wanted = agent_plist(&exe.to_string_lossy());
+    let p = agent_path();
+    if lasting_path(&exe.to_string_lossy())
+        && std::fs::read_to_string(&p).is_ok_and(|now| now != wanted)
+    {
+        let _ = std::fs::write(&p, wanted);
+    }
+}
 
 // ----------------------------------------------------------------------------------------------- theme
 
@@ -202,6 +220,19 @@ mod tests {
         let plist = super::agent_plist("/Users/a&b/<x>/sennheiser-control");
         assert!(plist.contains("<string>/Users/a&amp;b/&lt;x&gt;/sennheiser-control</string>"));
         assert!(plist.contains(&format!("<string>{}</string>", super::AGENT)));
+    }
+
+    #[test]
+    fn login_item_is_not_moved_to_a_disk_image() {
+        assert!(super::lasting_path(
+            "/Applications/Sennheiser Control.app/Contents/MacOS/sennheiser-control"
+        ));
+        assert!(!super::lasting_path(
+            "/Volumes/Sennheiser Control/Sennheiser Control.app/Contents/MacOS/sennheiser-control"
+        ));
+        assert!(!super::lasting_path(
+            "/private/var/folders/ab/T/AppTranslocation/1F2E/d/Sennheiser Control.app/Contents/MacOS/sennheiser-control"
+        ));
     }
 
     /// Touches the real ~/Library/LaunchAgents entry (restores the previous state). Run explicitly: `cargo test -p app -- --ignored`.

@@ -1,7 +1,14 @@
 //! macOS backend: paired devices and the RFCOMM link through `IOBluetooth.framework`.
 //!
-//! IOBluetooth hands a channel's callbacks to the run loop of the thread that opened it, so every
-//! link gets its own thread that opens the channel, writes to it and parks in its run loop.
+//! Every link gets its own thread that opens the channel and writes to it. Where the channel's
+//! callbacks land depends on the macOS version: older ones use the run loop of the thread that opened
+//! the channel, macOS 26 delivers them on the main thread whatever thread opened it (seen on 26.6).
+//! The link thread therefore runs its own loop while that loop has something attached, and the
+//! delegate only forwards into channels, so it works from either thread. The main thread has to be
+//! running its run loop: the app's always is, a command line tool wraps itself in [`with_main_loop`].
+//!
+//! The open is the async one: on macOS 26 `openRFCOMMChannelSync` off the main thread returns
+//! `kIOReturnError` at once while the open carries on and completes behind its back.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -53,6 +60,8 @@ pub fn paired_devices() -> Result<Vec<PairedDevice>, String> {
 struct Sink {
     tx: Sender<LinkEvent>,
     closed: Arc<AtomicBool>,
+    /// Status of the async open, sent once.
+    opened: Sender<i32>,
 }
 
 define_class!(
@@ -75,6 +84,11 @@ define_class!(
                 let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
                 let _ = self.ivars().tx.send(LinkEvent::Data(bytes.to_vec()));
             }
+        }
+
+        #[unsafe(method(rfcommChannelOpenComplete:status:))]
+        fn opened(&self, _channel: Option<&IOBluetoothRFCOMMChannel>, status: i32) {
+            let _ = self.ivars().opened.send(status);
         }
 
         #[unsafe(method(rfcommChannelClosed:))]
@@ -123,6 +137,10 @@ enum Out {
 pub(crate) struct Link {
     out: Sender<Out>,
     rl: Loop,
+    /// The link thread waits on `out` itself (nothing is attached to its run loop), so no kick is needed.
+    on_queue: Arc<AtomicBool>,
+    /// Disconnects once the link thread has closed the channel and left.
+    gone: Receiver<()>,
 }
 
 type Opened = Result<(Link, Receiver<LinkEvent>), LinkError>;
@@ -147,7 +165,7 @@ impl Link {
         self.out
             .send(Out::Data(bytes.to_vec(), done_tx))
             .map_err(|_| LinkError::Closed)?;
-        self.rl.kick();
+        self.kick();
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| LinkError::Closed)?
@@ -155,24 +173,52 @@ impl Link {
 
     pub(crate) fn close(&self) {
         let _ = self.out.send(Out::Close);
-        self.rl.kick();
+        self.kick();
+    }
+
+    fn kick(&self) {
+        if !self.on_queue.load(Ordering::SeqCst) {
+            self.rl.kick();
+        }
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
         self.close();
+        // let the close reach the headset: a process that exits first leaves the channel taken in
+        // bluetoothd for several seconds, and the next connect fails
+        let _ = self.gone.recv_timeout(Duration::from_secs(1));
     }
 }
 
 /// Run this thread's run loop for up to `secs`, or until something was handled or `Loop::kick` ran.
+/// False when nothing is attached to the loop, which then returns at once.
+fn run_loop(secs: f64) -> bool {
+    CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, secs, true)
+        != CFRunLoopRunResult::Finished
+}
+
+/// `run_loop`, sleeping instead when the loop has nothing attached so a polling caller can't spin.
 fn pump(secs: f64) {
-    // a run loop with nothing attached returns at once; sleep so that case can't spin
-    if CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, secs, true)
-        == CFRunLoopRunResult::Finished
-    {
+    if !run_loop(secs) {
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Run `work` on a second thread while this one, which must be the main thread, runs its run loop.
+/// For command line tools: without a running main loop macOS 26 delivers nothing from a channel.
+pub fn with_main_loop<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let worker = s.spawn(work);
+        while !worker.is_finished() {
+            autoreleasepool(|_| pump(0.05));
+        }
+        match worker.join() {
+            Ok(v) => v,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 /// RFCOMM channels of every cached SDP record that carries `uuid`, in record order.
@@ -199,7 +245,9 @@ fn channels(device: &IOBluetoothDevice, uuid: &IOBluetoothSDPUUID) -> Vec<u8> {
 }
 
 fn link_thread(device_id: &str, service: u128, timeout: Duration, ready: Sender<Opened>) {
-    let opened = autoreleasepool(|_| open(device_id, service, Instant::now() + timeout / 2));
+    let start = Instant::now();
+    let opened =
+        autoreleasepool(|_| open(device_id, service, start + timeout / 2, start + timeout));
     let (channel, _delegate, closed, events) = match opened {
         Ok(o) => o,
         Err(e) => {
@@ -217,19 +265,44 @@ fn link_thread(device_id: &str, service: u128, timeout: Duration, ready: Sender<
         return;
     };
     let (out_tx, out_rx) = unbounded();
+    let on_queue = Arc::new(AtomicBool::new(false));
+    let (leaving, gone) = bounded::<()>(0);
+    let mut leaving = Some(leaving);
     let link = Link {
+        gone,
         out: out_tx,
         rl: Loop(rl),
+        on_queue: on_queue.clone(),
     };
-    // the caller gave up waiting (timeout): `link` drops here and queues its own Close
-    let _ = ready.send(Ok((link, events)));
+    if let Err(unsent) = ready.send(Ok((link, events))) {
+        // the caller gave up waiting (timeout): `link` drops here and queues its own Close, and must
+        // not wait for this very thread to leave
+        leaving.take();
+        drop(unsent);
+    }
 
     let mtu = unsafe { channel.getMTU() }.max(1) as usize;
+    let mut own_loop = true;
     'run: while !closed.load(Ordering::SeqCst) {
-        // a bare run loop never drains autoreleased objects, so give each wait its own pool
-        autoreleasepool(|_| pump(3600.0));
+        let mut next = None;
+        if own_loop {
+            // a bare run loop never drains autoreleased objects, so give each wait its own pool
+            own_loop = autoreleasepool(|_| run_loop(3600.0));
+            on_queue.store(!own_loop, Ordering::SeqCst);
+        } else {
+            // the callbacks arrive on the main thread, so all this thread waits for is the queue
+            match out_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(o) => next = Some(o),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
         loop {
-            match out_rx.try_recv() {
+            let queued = match next.take() {
+                Some(o) => Ok(o),
+                None => out_rx.try_recv(),
+            };
+            match queued {
                 Ok(Out::Data(bytes, done)) => {
                     let mut res = Ok(());
                     for chunk in bytes.chunks(mtu) {
@@ -259,8 +332,13 @@ type Channel = (
     Receiver<LinkEvent>,
 );
 
-/// Find the service's RFCOMM channel and open it. `sdp_deadline` bounds the SDP query only.
-fn open(device_id: &str, service: u128, sdp_deadline: Instant) -> Result<Channel, LinkError> {
+/// Find the service's RFCOMM channel and open it. `sdp_deadline` bounds the SDP query, `deadline` the opens.
+fn open(
+    device_id: &str,
+    service: u128,
+    sdp_deadline: Instant,
+    deadline: Instant,
+) -> Result<Channel, LinkError> {
     let device =
         unsafe { IOBluetoothDevice::deviceWithAddressString(Some(&NSString::from_str(device_id))) }
             .ok_or(LinkError::ServiceNotFound)?;
@@ -290,20 +368,57 @@ fn open(device_id: &str, service: u128, sdp_deadline: Instant) -> Result<Channel
     let mut last = LinkError::ServiceNotFound;
     for ch in candidates {
         let (tx, rx) = unbounded();
+        let (opened_tx, opened_rx) = bounded(1);
         let closed = Arc::new(AtomicBool::new(false));
         let delegate = Delegate::new(Sink {
             tx,
             closed: closed.clone(),
+            opened: opened_tx,
         });
         let mut channel = None;
-        let r = unsafe {
-            device.openRFCOMMChannelSync_withChannelID_delegate(
+        let mut r = unsafe {
+            device.openRFCOMMChannelAsync_withChannelID_delegate(
                 Some(&mut channel),
                 ch,
                 Some(delegate.as_ref()),
             )
         };
-        let Some(channel) = channel.filter(|_| r == 0) else {
+        // always close what was handed out: a channel left half open keeps its number taken in
+        // bluetoothd until the headset reconnects
+        let give_up = |channel: &Option<Retained<IOBluetoothRFCOMMChannel>>| {
+            if let Some(c) = channel {
+                unsafe {
+                    c.setDelegate(None);
+                    c.closeChannel();
+                }
+            }
+        };
+        if r == 0 && channel.is_some() {
+            let status = loop {
+                if let Ok(status) = opened_rx.try_recv() {
+                    break Some(status);
+                }
+                if closed.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    break None;
+                }
+                pump(0.05);
+            };
+            match status {
+                Some(status) => r = status,
+                None if closed.load(Ordering::SeqCst) => {
+                    log::info!("channel {ch} closed while opening");
+                    give_up(&channel);
+                    last = LinkError::Closed;
+                    continue;
+                }
+                None => {
+                    give_up(&channel);
+                    return Err(LinkError::Timeout);
+                }
+            }
+        }
+        let Some(channel) = channel.take_if(|_| r == 0) else {
+            give_up(&channel);
             log::info!("channel {ch} rejected (0x{r:08x})");
             last = LinkError::Os(format!("RFCOMM open failed (0x{r:08x})"));
             continue;

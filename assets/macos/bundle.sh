@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 
 cargo build --release -p app
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
 app="target/release/Sennheiser Control.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

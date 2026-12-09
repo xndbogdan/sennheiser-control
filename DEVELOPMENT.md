@@ -148,13 +148,15 @@ lockfile only blocks a second instance; quit via the tray menu).
 
 ## macOS build
 
-Status: compiles and lints clean for `aarch64-apple-darwin`, but has not run on a Mac yet. Everything
-below is how it is built to work, not what was observed.
+Status: run on one Mac (Apple silicon, macOS 26.6) with an M4 on firmware 3.38.3: the bundle builds, the app
+and `hsctl` connect, read and set over the real link, and a second launch and `--quit` reach the running
+instance. Not looked at yet: the menu bar icon and menu, notifications, "Open at login", older macOS versions.
 
 Prereq: Rust and the Xcode command line tools (`xcode-select --install`). No other packages.
 
 ```
 sh assets/macos/bundle.sh      # target/release/Sennheiser Control.app (ad-hoc signed)
+sh assets/macos/dmg.sh         # the same, packed as Sennheiser-Control-<version>.dmg (drag onto Applications)
 cargo run -p app -- --sim      # simulated headset, no hardware needed
 cargo run -p hsctl -- scan     # list paired headsets (IOBluetooth check)
 cargo test --workspace
@@ -164,19 +166,31 @@ It is the same app as on Windows and Linux; the macOS parts are `crates/bluetoot
 `app/src/platform_mac.rs`, plus `cfg(target_os = "macos")` branches in the tray.
 
 - Bluetooth is `IOBluetooth.framework` through the `objc2-io-bluetooth` bindings. Discovery polls the paired
-  devices (the 2 s diff loop Linux uses). Each RFCOMM link has its own thread, because IOBluetooth delivers a
-  channel's data to the run loop of the thread that opened it; that thread parks in its run loop and wakes for
-  incoming data or a queued write. Channels come from the cached SDP records (a query is sent when there are
-  none), and as on Linux every channel that lists the GAIA UUID is tried, keeping the first that survives 700 ms.
+  devices (the 2 s diff loop Linux uses). Each RFCOMM link has its own thread, which opens the channel and
+  writes to it. macOS 26 delivers a channel's callbacks on the main thread whatever thread opened it, so the
+  main thread must be running its run loop (the app's is; `hsctl` moves its work to a second thread through
+  `bluetooth::with_main_loop`). Older versions are documented to use the run loop of the opening thread, so the
+  link thread still runs its own loop while anything is attached to it. The open is the async one: on macOS 26
+  `openRFCOMMChannelSync` off the main thread returns `kIOReturnError` at once while the open carries on, and
+  the abandoned channel stays taken in `bluetoothd` until the headset reconnects. Channels come from the cached
+  SDP records (a query is sent when there are none) and every channel that lists the GAIA UUID is tried,
+  keeping the first that survives 700 ms; on macOS the M4 lists it on one channel only (15). Channel 14 is a
+  different service (iAP2-style UUID): opening it by hand made the headset drop the whole Bluetooth connection.
 - The menu bar icon has to live on the main thread, so the tray thread only paces it and the work is dispatched
   to the main queue. Dark or light glyphs follow the status item's own appearance, since the menu bar takes its
   colour from the wallpaper rather than from the app theme.
 - The bundle matters: `Info.plist` carries the Bluetooth usage text (macOS kills an app that touches Bluetooth
   without it) and `LSUIElement`, which hides the Dock icon. A bare `cargo run` binary shows a Dock icon and uses
   the Bluetooth permission of the terminal it was started from.
-- "Open at login" writes `~/Library/LaunchAgents/io.github.xndbogdan.sennheiser-control.plist`.
+- "Open at login" writes `~/Library/LaunchAgents/io.github.xndbogdan.sennheiser-control.plist`. The entry
+  holds the app's path, so on start the app points an existing one at where it runs from now (it follows a
+  move into Applications, and ignores a run from the disk image).
 - Settings and logs live in `~/Library/Application Support/SennheiserControl/`. `instance.sock` in that folder is
   the single-instance lock; a second launch uses it to show the running window, `--quit` to stop it.
+
+`dmg.sh` lays the image's window out by scripting the Finder (macOS asks to allow that once); without a
+desktop session it warns and leaves a plain window. The background is `assets/macos/dmg-background.tiff`,
+drawn by `swift assets/macos/dmg-background.swift`; the icon positions in `dmg.sh` belong to that picture.
 
 Known gaps: the window opens at the default spot instead of under the menu bar icon and has square corners;
 low-battery banners go through `osascript` and are listed under Script Editor; the app is not notarized, so a

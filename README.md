@@ -70,8 +70,8 @@ Tested on Fedora/KDE with M4 firmware 3.37.3.
 ### macOS
 
 New and not yet tried on a real Mac, so expect rough edges and please report what you find. There's no release
-build yet: with Rust and the Xcode command line tools installed, run `sh assets/macos/bundle.sh` and open
-`target/release/Sennheiser Control.app`. Pair and connect the headphones in System Settings → Bluetooth first, and
+build yet: with Rust and the Xcode command line tools installed, run `sh assets/macos/dmg.sh`, open
+`target/release/Sennheiser-Control-<version>.dmg` and drag the app onto Applications. Pair and connect the headphones in System Settings → Bluetooth first, and
 allow Bluetooth when macOS asks. It lives in the menu bar: left-click for the window, right-click for the quick
 menu. Details are in [`DEVELOPMENT.md`](DEVELOPMENT.md#macos-build).
 
